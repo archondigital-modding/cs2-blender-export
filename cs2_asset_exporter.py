@@ -1,7 +1,8 @@
+# -*- coding: utf-8 -*-
 bl_info = {
     "name": "Cities: Skylines 2 Asset Exporter (Normals + MaskMap Builder)",
-    "author": "Jon Cuevas @archondigital",
-    "version": (1, 4, 0),
+    "author": "Jon Cuevas and ChatGPT",
+    "version": (1, 4, 1),
     "blender": (3, 6, 0),
     "location": "View3D > Sidebar > CS2 Export",
     "description": "Export selected meshes to CS2-ready FBX + textures. Includes CS2-safe naming, normal Y conversion, and MaskMap builder.",
@@ -154,6 +155,7 @@ def copy_image_as_png(image: bpy.types.Image, dest_path: str, invert_green: bool
         _ = tmp.size  # touch to ensure loaded
 
         if invert_green and tmp.pixels:
+            # NOTE: can be slow on big textures
             px = list(tmp.pixels)  # RGBA float array
             for i in range(1, len(px), 4):  # G channel
                 px[i] = 1.0 - px[i]
@@ -205,6 +207,7 @@ def export_better_fbx_filtered(filepath: str, settings):
             return op(filepath=filepath)
 
     kwargs = {}
+
     def set_if_exists(key, value):
         if key in allowed:
             kwargs[key] = value
@@ -271,12 +274,10 @@ def _grayscale_from_image(img: bpy.types.Image, target_w: int, target_h: int):
         _ensure_image_size_loaded(tmp)
         w, h = tmp.size
         if w != target_w or h != target_h:
-            # scale temp copy non-destructively
             tmp.scale(target_w, target_h)
 
         px = list(tmp.pixels)  # RGBA floats
         gray = [0.0] * (target_w * target_h)
-        # average RGB
         for i in range(target_w * target_h):
             r = px[i*4 + 0]
             g = px[i*4 + 1]
@@ -306,7 +307,6 @@ def _choose_maskmap_resolution(images):
         w, h = img.size
         if w <= 0 or h <= 0:
             continue
-        # prefer largest square
         area = w * h
         if best is None or area > best[0]:
             best = (area, w, h)
@@ -328,16 +328,14 @@ def build_cs2_maskmap_from_material(material, target_path: str, settings, report
         report_fn({'WARNING'}, f"MaskMap build: material '{material.name}' has no Principled BSDF; skipping build.")
         return False
 
-    # Detect images from sockets
     metallic_sock = bsdf.inputs.get("Metallic")
     roughness_sock = bsdf.inputs.get("Roughness")
-    clearcoat_sock = bsdf.inputs.get("Clearcoat")  # coat
+    clearcoat_sock = bsdf.inputs.get("Clearcoat")
 
     metallic_img = upstream_first_image(metallic_sock) if metallic_sock else None
     roughness_img = upstream_first_image(roughness_sock) if roughness_sock else None
     coat_img = upstream_first_image(clearcoat_sock) if clearcoat_sock else None
 
-    # Determine target resolution
     tw, th = _choose_maskmap_resolution([metallic_img, roughness_img, coat_img])
 
     if tw != th and settings.warn_texture_square:
@@ -345,7 +343,6 @@ def build_cs2_maskmap_from_material(material, target_path: str, settings, report
 
     n = tw * th
 
-    # Build channels
     if metallic_img:
         R = _grayscale_from_image(metallic_img, tw, th)
     else:
@@ -361,10 +358,8 @@ def build_cs2_maskmap_from_material(material, target_path: str, settings, report
     else:
         rough = _constant_channel(roughness_sock.default_value if roughness_sock else 0.8, n)
 
-    # A = glossiness = 1 - roughness
     A = [max(0.0, min(1.0, 1.0 - rv)) for rv in rough]
 
-    # Compose RGBA pixels (B unused -> 0)
     pixels = [0.0] * (n * 4)
     for i in range(n):
         pixels[i*4 + 0] = R[i]
@@ -372,8 +367,7 @@ def build_cs2_maskmap_from_material(material, target_path: str, settings, report
         pixels[i*4 + 2] = 0.0
         pixels[i*4 + 3] = A[i]
 
-    # Create and save temp image
-    img_name = f"{settings._tmp_prefix}_MaskMap"
+    img_name = f"{settings.tmp_prefix}_MaskMap"
     out_img = bpy.data.images.new(img_name, width=tw, height=th, alpha=True, float_buffer=True)
     try:
         out_img.pixels = pixels
@@ -386,9 +380,7 @@ def build_cs2_maskmap_from_material(material, target_path: str, settings, report
         except Exception:
             pass
 
-    # Optional analysis / warnings (shine diagnostics)
     if settings.analyze_shine:
-        # mean coat and mean gloss
         mean_coat = sum(G) / max(1, len(G))
         mean_gloss = sum(A) / max(1, len(A))
 
@@ -404,12 +396,16 @@ def build_cs2_maskmap_from_material(material, target_path: str, settings, report
 # --------------------------
 
 class CS2ExportSettings(PropertyGroup):
-    # internal use (safe unique temp image naming)
-    _tmp_prefix: StringProperty(default="CS2TMP")
+    # internal use (hidden)
+    tmp_prefix: StringProperty(
+        name="tmp_prefix",
+        default="CS2TMP",
+        options={'HIDDEN'},
+    )
 
     asset_name: StringProperty(
         name="Asset Name",
-        description="Base name used for FBX and texture filenames (will be sanitized for CS2).",
+        description="Base name used for FBX and texture filenames (will be sanitized for CS2 if enabled).",
         default="MyAsset",
     )
 
@@ -420,7 +416,6 @@ class CS2ExportSettings(PropertyGroup):
         default="",
     )
 
-    # Axis controls
     axis_forward: EnumProperty(
         name="Forward",
         items=[('-Z', "-Z", ""), ('Z', "Z", ""), ('-Y', "-Y", ""), ('Y', "Y", ""), ('-X', "-X", ""), ('X', "X", "")],
@@ -444,7 +439,6 @@ class CS2ExportSettings(PropertyGroup):
         default=True,
     )
 
-    # Better FBX
     require_fbx_2018: BoolProperty(
         name="Use Better FBX (FBX 2018)",
         description="Use Better FBX exporter (recommended for CS2 FBX 2018 requirement).",
@@ -456,14 +450,12 @@ class CS2ExportSettings(PropertyGroup):
         default="FBX201800",
     )
 
-    # Naming enforcement
     enforce_cs2_name: BoolProperty(
         name="Enforce CS2-safe base name",
-        description="Removes underscores/spaces/non-alphanumerics from the base asset name.",
+        description="Removes underscores/spaces/non-alphanumerics from the base asset name to avoid CS2 filename parsing errors.",
         default=True,
     )
 
-    # Texture export
     export_textures: BoolProperty(
         name="Export Textures (PNG + rename)",
         description="Export detected textures as PNGs renamed to CS2 suffixes.",
@@ -476,7 +468,6 @@ class CS2ExportSettings(PropertyGroup):
         default=True,
     )
 
-    # Normal handling
     normal_y_mode: EnumProperty(
         name="Normal Y Mode",
         description="CS2 expects OpenGL normals. Use DirectX->OpenGL if your normal map is DirectX.",
@@ -487,7 +478,6 @@ class CS2ExportSettings(PropertyGroup):
         default='OPENGL',
     )
 
-    # MaskMap build
     maskmap_mode: EnumProperty(
         name="MaskMap Mode",
         description="Copy existing MaskMap or build from Principled BSDF Metallic/Clearcoat/Roughness inputs.",
@@ -524,7 +514,6 @@ class CS2ExportSettings(PropertyGroup):
         default=True,
     )
 
-    # Mask/Control detection hints
     maskmap_hint: StringProperty(
         name="MaskMap Hint",
         description="Substring to locate existing MaskMap image (e.g. 'maskmap'). Blank = heuristic.",
@@ -574,7 +563,7 @@ class EXPORT_OT_cs2_asset(Operator):
             self.report({'ERROR'}, f"FBX exists and Overwrite is off: {fbx_path}")
             return {'CANCELLED'}
 
-        # -------- Export FBX --------
+        # Export FBX
         try:
             if s.require_fbx_2018:
                 export_better_fbx_filtered(fbx_path, s)
@@ -600,23 +589,20 @@ class EXPORT_OT_cs2_asset(Operator):
             self.report({'ERROR'}, f"FBX export failed: {e}")
             return {'CANCELLED'}
 
-        # -------- Export Textures --------
+        # Export Textures
         if s.export_textures:
             materials = []
             for obj in meshes:
                 for slot in obj.material_slots:
                     if slot and slot.material:
                         materials.append(slot.material)
-
-            # Prefer unique materials
             materials = list(dict.fromkeys(materials))
 
-            # Detect BaseColor/Normal/Emissive
             detected = {}
             for mat in materials:
                 detected.update(detect_textures_from_material(mat))
 
-            # ControlMask: keep as “find existing” (cannot be reliably derived)
+            # ControlMask: find existing
             ctrl_img = None
             if s.controlmask_hint:
                 ctrl_img = find_image_by_name_heuristic(materials, s.controlmask_hint)
@@ -624,7 +610,7 @@ class EXPORT_OT_cs2_asset(Operator):
                 _, guess_ctrl = guess_maskmap_and_controlmask(materials)
                 ctrl_img = guess_ctrl
 
-            # MaskMap: either copy existing OR build from material
+            # MaskMap: copy or build
             mask_img = None
             built_mask = False
 
@@ -635,18 +621,17 @@ class EXPORT_OT_cs2_asset(Operator):
                     guess_mask, _ = guess_maskmap_and_controlmask(materials)
                     mask_img = guess_mask
             else:
-                # BUILD from first material (typical asset uses one material)
                 if materials:
                     out_mask_path = os.path.join(export_dir, f"{asset_name}_MaskMap.png")
                     if os.path.exists(out_mask_path) and not s.overwrite:
                         self.report({'WARNING'}, f"Skipped existing MaskMap (Overwrite off): {out_mask_path}")
                     else:
-                        s._tmp_prefix = f"CS2TMP_{asset_name}"
+                        s.tmp_prefix = f"CS2TMP_{asset_name}"
                         built_mask = build_cs2_maskmap_from_material(materials[0], out_mask_path, s, self.report)
                 else:
                     self.report({'WARNING'}, "MaskMap build requested, but no materials found on selection.")
 
-            # Export BaseColor
+            # BaseColor
             base = detected.get("BaseColor")
             if base:
                 out_path = os.path.join(export_dir, f"{asset_name}_BaseColor.png")
@@ -655,7 +640,7 @@ class EXPORT_OT_cs2_asset(Operator):
             else:
                 self.report({'WARNING'}, "BaseColor not detected (Principled Base Color not linked to an Image Texture).")
 
-            # Export Normal (with optional DX->GL conversion)
+            # Normal
             normal = detected.get("Normal")
             if normal:
                 out_path = os.path.join(export_dir, f"{asset_name}_Normal.png")
@@ -665,22 +650,22 @@ class EXPORT_OT_cs2_asset(Operator):
             else:
                 self.report({'WARNING'}, "Normal not detected (Principled Normal not linked to an Image Texture).")
 
-            # Export Emissive
+            # Emissive
             emiss = detected.get("Emissive")
             if emiss:
                 out_path = os.path.join(export_dir, f"{asset_name}_Emissive.png")
                 if not (os.path.exists(out_path) and not s.overwrite):
                     copy_image_as_png(emiss, out_path, invert_green=False)
 
-            # Export ControlMask
+            # ControlMask
             if ctrl_img:
                 out_path = os.path.join(export_dir, f"{asset_name}_ControlMask.png")
                 if not (os.path.exists(out_path) and not s.overwrite):
                     copy_image_as_png(ctrl_img, out_path, invert_green=False)
             else:
-                self.report({'WARNING'}, "ControlMask not found. CS2 assets often require a valid ControlMask; provide one and use ControlMask Hint if needed.")
+                self.report({'WARNING'}, "ControlMask not found. Provide one and set ControlMask Hint if needed.")
 
-            # Export MaskMap if in COPY mode and found
+            # MaskMap (COPY mode only)
             if s.maskmap_mode == 'COPY':
                 if mask_img:
                     out_path = os.path.join(export_dir, f"{asset_name}_MaskMap.png")
@@ -727,6 +712,7 @@ class VIEW3D_PT_cs2_export(Panel):
         row = layout.row(align=True)
         row.prop(s, "axis_forward")
         row.prop(s, "axis_up")
+
         col = layout.column(align=True)
         col.prop(s, "apply_transform")
         col.prop(s, "triangulate")
@@ -736,7 +722,7 @@ class VIEW3D_PT_cs2_export(Panel):
         box = layout.box()
         box.label(text="Normals")
         box.prop(s, "normal_y_mode")
-        box.label(text="If your asset looks dark/shiny due to normals, try DirectX->OpenGL.")
+        box.label(text="If your asset looks wrong, try DirectX->OpenGL.")
 
         layout.separator()
 
